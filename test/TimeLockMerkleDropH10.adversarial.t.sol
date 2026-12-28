@@ -246,8 +246,10 @@ contract TimeLockMerkleDropH10AdversarialTest is DropFixture, WalletGas {
         assertEq(leaf, leaves[4]);
     }
 
-    /// @dev On the untouched production contract, made-up leaves and proofs get nobody in.
+    /// @dev On the untouched production contract, made-up leaves and proofs get nobody in. The second
+    ///      claim carries the caller's own correctly encoded leaf, so only the Merkle check refuses it.
     function testFuzz_productionRootRefusesInventedProofs(
+        address caller,
         uint256 index,
         bytes32 leaf,
         bytes32[] memory proof,
@@ -255,10 +257,57 @@ contract TimeLockMerkleDropH10AdversarialTest is DropFixture, WalletGas {
     ) public {
         vm.assume(leaf != PRODUCTION_ROOT);
         vm.warp(bound(ts, UNLOCK_AT, EXPIRES_AT - 1));
-        assertFalse(production.verifyLeaf(leaf, proof));
+        bytes32[2] memory tried = [leaf, _leaf(index, caller)];
+        for (uint256 i; i < tried.length; ++i) {
+            assertFalse(production.verifyLeaf(tried[i], proof));
+            vm.prank(caller);
+            vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+            production.claim(index, tried[i], proof);
+            assertFalse(production.isClaimed(index));
+        }
+    }
+
+    // ---------------------------------------------------------------- binding
+
+    /// @dev Every proof here is genuine, so only the tie to index and sender can refuse the claim.
+    function test_everyLeafIsRefusedToOtherAccountsAndUnderOtherIndices() public {
+        vm.warp(UNLOCK_AT);
+        for (uint256 i; i < ENTRIES; ++i) {
+            assertEq(drop.leafFor(indices[i], accounts[i]), leaves[i]);
+            bytes32[] memory proof = _proof(i);
+            for (uint256 j; j < ENTRIES; ++j) {
+                if (j == i) continue;
+                vm.prank(accounts[j]);
+                vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+                drop.claim(indices[i], leaves[i], proof);
+                vm.prank(accounts[i]);
+                vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+                drop.claim(indices[j], leaves[i], proof);
+            }
+        }
+        // None of the refusals used up an index.
+        for (uint256 i; i < ENTRIES; ++i) {
+            _assertUnclaimed(indices[i]);
+            _claim(i);
+        }
+    }
+
+    /// forge-config: default.fuzz.runs = 1000
+    function testFuzz_aLeafWorksOnlyForItsIndexAndAccount(uint256 entry, uint256 index, address caller, uint8 keep)
+        public
+    {
+        entry = bound(entry, 0, ENTRIES - 1);
+        // Two thirds of the runs get one of the two right.
+        if (keep % 3 == 0) index = indices[entry];
+        if (keep % 3 == 1) caller = accounts[entry];
+        vm.assume(index != indices[entry] || caller != accounts[entry]);
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory proof = _proof(entry);
+        assertTrue(drop.verifyLeaf(leaves[entry], proof));
+        vm.prank(caller);
         vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
-        production.claim(index, leaf, proof);
-        assertFalse(production.isClaimed(index));
+        drop.claim(index, leaves[entry], proof);
+        _assertUnclaimed(index);
     }
 
     // -------------------------------------------------------- event and storage
@@ -370,10 +419,18 @@ contract TimeLockMerkleDropH10AdversarialTest is DropFixture, WalletGas {
         address payable refusing = payable(address(new RefusingRecipient()));
         vm.deal(address(drop), 1 ether);
         vm.warp(EXPIRES_AT);
-        vm.prank(owner);
-        vm.expectRevert(TimeLockMerkleDropBase.SweepFailed.selector);
-        drop.sweepAfterExpiry(refusing);
-        assertEq(address(drop).balance, 1 ether);
+        address payable[3] memory bad = [refusing, payable(address(drop)), payable(address(0))];
+        bytes4[3] memory why = [
+            TimeLockMerkleDropBase.SweepFailed.selector,
+            TimeLockMerkleDropBase.SelfRecipient.selector,
+            TimeLockMerkleDropBase.ZeroRecipient.selector
+        ];
+        for (uint256 i; i < bad.length; ++i) {
+            vm.prank(owner);
+            vm.expectRevert(why[i]);
+            drop.sweepAfterExpiry(bad[i]);
+            assertEq(address(drop).balance, 1 ether);
+        }
 
         vm.prank(owner);
         drop.sweepAfterExpiry(treasury);

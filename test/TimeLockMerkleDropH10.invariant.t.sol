@@ -27,6 +27,7 @@ contract DropHandler is DropFixture {
         uint256 claimedOutsideWindow;
         uint256 claimedTwice;
         uint256 claimedWithBadProof;
+        uint256 claimedUnearned;
         uint256 goodClaimRefused;
         uint256 sweptWithoutRight;
         uint256 goodSweepRefused;
@@ -117,6 +118,26 @@ contract DropHandler is DropFixture {
         }
     }
 
+    /// @dev Real tree nodes with real proofs, used by the wrong account, under the wrong index, or
+    ///      standing in for a leaf.
+    function claimUnearned(uint256 entry, uint256 other, uint8 kind) external atClock {
+        entry = bound(entry, 0, ENTRIES - 1);
+        other = (entry + bound(other, 1, ENTRIES - 1)) % ENTRIES;
+        uint256 index = indices[entry];
+        bytes32 leaf = leaves[entry];
+        bytes32[] memory proof = _proofs[entry];
+        address caller = accounts[entry];
+        if (kind % 3 == 0) caller = accounts[other];
+        else if (kind % 3 == 1) index = indices[other];
+        else (leaf, proof) = (testRoot, new bytes32[](0));
+        vm.prank(caller);
+        try drop.claim(index, leaf, proof) {
+            ++_unexpected.claimedUnearned;
+        } catch {
+            ++refusals;
+        }
+    }
+
     function donate(uint256 amount, bool forced) external atClock {
         amount = bound(amount, 0, 10 ether);
         vm.deal(address(this), amount);
@@ -162,7 +183,7 @@ contract TimeLockMerkleDropH10InvariantTest is DropFixture {
     function setUp() public {
         handler = new DropHandler();
         drop = handler.drop();
-        bytes4[] memory selectors = new bytes4[](8);
+        bytes4[] memory selectors = new bytes4[](9);
         selectors[0] = handler.passTime.selector;
         selectors[1] = handler.claim.selector;
         selectors[2] = handler.claimWithBadProof.selector;
@@ -172,6 +193,7 @@ contract TimeLockMerkleDropH10InvariantTest is DropFixture {
         // Listed twice so that sequences claim and move time more often than they sweep.
         selectors[6] = handler.claim.selector;
         selectors[7] = handler.passTime.selector;
+        selectors[8] = handler.claimUnearned.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: selectors}));
         targetContract(address(handler));
     }
@@ -223,6 +245,7 @@ contract TimeLockMerkleDropH10InvariantTest is DropFixture {
         assertTrue(seen.claimedOutsideWindow == 0, "claimed outside the window");
         assertTrue(seen.claimedTwice == 0, "claimed twice");
         assertTrue(seen.claimedWithBadProof == 0, "claimed with a bad proof");
+        assertTrue(seen.claimedUnearned == 0, "claimed with somebody else's leaf, index or a tree node");
         assertTrue(seen.goodClaimRefused == 0, "good claim refused");
         assertTrue(seen.goodSweepRefused == 0, "good sweep refused");
         assertTrue(seen.donationRefused == 0, "donation refused");
@@ -241,8 +264,11 @@ contract TimeLockMerkleDropH10InvariantTest is DropFixture {
         handler.claim(0);
         handler.claim(0);
         handler.claimWithBadProof(1, 0, 0);
+        for (uint8 kind; kind < 3; ++kind) {
+            handler.claimUnearned(1, 1, kind);
+        }
         assertEq(handler.claims(), 1);
-        assertEq(handler.refusals(), 4);
+        assertEq(handler.refusals(), 7);
 
         handler.passTime(2);
         handler.claim(6);

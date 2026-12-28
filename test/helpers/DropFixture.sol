@@ -27,7 +27,7 @@ abstract contract DropFixture is Test {
         indices = [uint256(0), 1, 7, 255, 256, 257, type(uint256).max];
         for (uint256 i; i < ENTRIES; ++i) {
             accounts.push(makeAddr(string.concat("claimant", vm.toString(i))));
-            leaves.push(keccak256(bytes.concat(keccak256(abi.encode(indices[i], accounts[i])))));
+            leaves.push(_leaf(indices[i], accounts[i]));
         }
         (testRoot,) = _climb(0);
     }
@@ -78,6 +78,11 @@ abstract contract DropFixture is Test {
         for (uint256 i; i < used; ++i) {
             proof[i] = path[i];
         }
+    }
+
+    /// @dev OpenZeppelin's StandardMerkleTree leaf of (uint256 index, address account).
+    function _leaf(uint256 index, address account) internal pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(index, account))));
     }
 
     function _pair(bytes32 a, bytes32 b) internal pure returns (bytes32) {
