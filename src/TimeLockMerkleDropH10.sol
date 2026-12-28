@@ -43,6 +43,7 @@ abstract contract TimeLockMerkleDropBase is ReentrancyGuard {
     error NotExpired();
     error NotOwner();
     error ZeroRecipient();
+    error SelfRecipient();
     error SweepFailed();
 
     /// @dev Never reads block.timestamp, so construction can never revert on time.
@@ -91,6 +92,14 @@ abstract contract TimeLockMerkleDropBase is ReentrancyGuard {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
 
+    /// @notice The only leaf `account` may claim `index` with: the OpenZeppelin StandardMerkleTree
+    ///         leaf of the values `(uint256 index, address account)`,
+    ///         `keccak256(bytes.concat(keccak256(abi.encode(index, account))))`.
+    /// @dev The double hash keeps a leaf from ever equalling a 64-byte interior node or the root.
+    function leafFor(uint256 index, address account) public pure returns (bytes32) {
+        return keccak256(bytes.concat(keccak256(abi.encode(index, account))));
+    }
+
     // ---------------------------------------------------------------- actions
 
     /// @notice Claim `index` with `leaf` proven against MERKLE_ROOT, strictly inside the window.
@@ -98,6 +107,9 @@ abstract contract TimeLockMerkleDropBase is ReentrancyGuard {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
         if (isClaimed(index)) revert AlreadyClaimed();
+        // Bind the leaf to (index, msg.sender): refuses the root, interior nodes, a leaf replayed
+        // under another index and a leaf copied by another sender.
+        if (leaf != leafFor(index, msg.sender)) revert InvalidProof();
         if (!verifyLeaf(leaf, proof)) revert InvalidProof();
 
         _claimedBitmap[index / 256] |= uint256(1) << (index % 256);
@@ -112,6 +124,7 @@ abstract contract TimeLockMerkleDropBase is ReentrancyGuard {
         if (msg.sender != _OWNER) revert NotOwner();
         if (block.timestamp < EXPIRES_AT) revert NotExpired();
         if (to == address(0)) revert ZeroRecipient();
+        if (to == address(this)) revert SelfRecipient();
         uint256 amount = address(this).balance;
         emit Swept(to, amount);
         (bool ok,) = to.call{value: amount}("");

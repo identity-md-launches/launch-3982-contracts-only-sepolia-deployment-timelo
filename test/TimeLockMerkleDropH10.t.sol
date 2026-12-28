@@ -243,23 +243,98 @@ contract TimeLockMerkleDropH10Test is Test {
         drop.claim(idx, leaves[idx], p);
     }
 
-    function testFuzz_claimInsideWindowSucceedsOnce(uint256 ts, uint8 i, address caller) public {
+    function testFuzz_claimInsideWindowSucceedsOnce(uint256 ts, uint8 i, address stranger) public {
         uint256 idx = i % 4;
+        address[4] memory who = [alice, bob, carol, dave];
+        address holder = who[idx];
+        vm.assume(stranger != holder);
         ts = bound(ts, UNLOCK_AT, EXPIRES_AT - 1);
         vm.warp(ts);
         bytes32[] memory p = _proof(idx);
-        vm.prank(caller);
+        // copying the holder's exact calldata from another account fails
+        vm.prank(stranger);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(idx, leaves[idx], p);
+        vm.prank(holder);
         drop.claim(idx, leaves[idx], p);
         (address c, bytes32 l, uint64 at) = drop.claimRecord(idx);
-        assertEq(c, caller);
+        assertEq(c, holder);
         assertEq(l, leaves[idx]);
         assertEq(at, uint64(ts));
         for (uint256 j; j < 4; ++j) {
             assertEq(drop.isClaimed(j), j == idx);
         }
-        vm.prank(caller);
+        vm.prank(holder);
         vm.expectRevert(TimeLockMerkleDropBase.AlreadyClaimed.selector);
         drop.claim(idx, leaves[idx], p);
+    }
+
+    function test_leafForMatchesStandardEncoding() public view {
+        assertEq(drop.leafFor(0, alice), leaves[0]);
+        assertEq(real.leafFor(3, dave), leaves[3]);
+    }
+
+    function test_frontRunWithCopiedCalldataReverts() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory p = _proof(0);
+        vm.prank(makeAddr("mallory"));
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(0, leaves[0], p);
+        vm.prank(alice);
+        drop.claim(0, leaves[0], p);
+        (address c,,) = drop.claimRecord(0);
+        assertEq(c, alice);
+    }
+
+    function test_leafReplayUnderOtherIndicesReverts() public {
+        vm.warp(UNLOCK_AT);
+        bytes32[] memory p = _proof(0);
+        vm.prank(alice);
+        drop.claim(0, leaves[0], p);
+        address[2] memory callers = [alice, makeAddr("mallory")];
+        uint256[4] memory idx = [uint256(1), 2, 777, type(uint256).max];
+        for (uint256 c; c < 2; ++c) {
+            for (uint256 k; k < 4; ++k) {
+                vm.prank(callers[c]);
+                vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+                drop.claim(idx[k], leaves[0], p);
+                assertFalse(drop.isClaimed(idx[k]));
+            }
+        }
+        vm.prank(bob);
+        drop.claim(1, leaves[1], _proof(1));
+        (address holder,,) = drop.claimRecord(1);
+        assertEq(holder, bob);
+    }
+
+    function test_realRootAsLeafWithEmptyProofReverts() public {
+        vm.warp(UNLOCK_AT);
+        assertTrue(real.verifyLeaf(REAL_ROOT, new bytes32[](0))); // the raw view is OZ's verify
+        vm.prank(makeAddr("mallory"));
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        real.claim(0, REAL_ROOT, new bytes32[](0));
+        assertFalse(real.isClaimed(0));
+    }
+
+    function testFuzz_rootAsLeafNeverClaims(uint256 index, address caller, uint256 ts) public {
+        ts = bound(ts, UNLOCK_AT, EXPIRES_AT - 1);
+        vm.warp(ts);
+        vm.prank(caller);
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(index, root, new bytes32[](0));
+        assertFalse(drop.isClaimed(index));
+    }
+
+    function test_interiorNodeAsLeafReverts() public {
+        vm.warp(UNLOCK_AT);
+        bytes32 node = _hashPair(leaves[2], leaves[3]);
+        bytes32[] memory p = new bytes32[](1);
+        p[0] = _hashPair(leaves[0], leaves[1]);
+        assertTrue(drop.verifyLeaf(node, p));
+        vm.prank(makeAddr("mallory"));
+        vm.expectRevert(TimeLockMerkleDropBase.InvalidProof.selector);
+        drop.claim(2, node, p);
+        assertFalse(drop.isClaimed(2));
     }
 
     function testFuzz_randomLeafRejected(bytes32 leaf, uint256 ts) public {
@@ -275,14 +350,20 @@ contract TimeLockMerkleDropH10Test is Test {
 
     function testFuzz_bitmapIsolatesIndices(uint256 a, uint256 b) public {
         vm.assume(a != b);
-        // single-leaf tree: root == leaf, empty proof
-        bytes32 leaf = keccak256("single");
-        DropHarness d = new DropHarness(leaf, owner);
+        // two-leaf tree for alice at indices a and b
+        bytes32 la = _leaf(a, alice);
+        bytes32 lb = _leaf(b, alice);
+        DropHarness d = new DropHarness(_hashPair(la, lb), owner);
         vm.warp(UNLOCK_AT);
-        d.claim(a, leaf, new bytes32[](0));
+        bytes32[] memory p = new bytes32[](1);
+        p[0] = lb;
+        vm.prank(alice);
+        d.claim(a, la, p);
         assertTrue(d.isClaimed(a));
         assertFalse(d.isClaimed(b));
-        d.claim(b, leaf, new bytes32[](0));
+        p[0] = la;
+        vm.prank(alice);
+        d.claim(b, lb, p);
         assertTrue(d.isClaimed(b));
     }
 
@@ -305,6 +386,10 @@ contract TimeLockMerkleDropH10Test is Test {
         vm.prank(owner);
         vm.expectRevert(TimeLockMerkleDropBase.ZeroRecipient.selector);
         drop.sweepAfterExpiry(payable(address(0)));
+
+        vm.prank(owner);
+        vm.expectRevert(TimeLockMerkleDropBase.SelfRecipient.selector);
+        drop.sweepAfterExpiry(payable(address(drop)));
 
         vm.prank(owner);
         drop.sweepAfterExpiry(to);
